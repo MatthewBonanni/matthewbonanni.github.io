@@ -457,6 +457,8 @@
             <option value="dsv4flash">DeepSeek-V4-Flash</option>
             <option value="dsv41flash">DeepSeek-V4.1-Flash</option>
             <option value="kimik31pro">Kimi-K3.1-Pro</option>
+            <option value="minimaxm3">MiniMax-M3</option>
+            <option value="minimaxm31flash">MiniMax-M3.1-Flash</option>
             <option value="mistrallarge4">Mistral-Large-4</option>
             <option value="qwen38flash">Qwen3.8-Flash-Next</option>
           </select>
@@ -861,6 +863,33 @@
           "sm90-bf16": layout([19742976, 640, 9, 0], [2027520, 640, 105, 600], [[12, 640]], [17694720, 640]),
         },
       },
+      minimaxm3: {
+        name: "MiniMax-M3",
+        note: "Hypothetical estimate: vLLM has no HiSparse support for MiniMax-M3. Assumes a port that offloads the sparse layers’ main K/V and keeps the BF16 indexer keys and the 3 full-attention layers on GPU, which caps the gain near 2× with FP8 KV. BF16 checkpoint, which leaves little KV room on 8 H200s, so this defaults to DP2 × TP8 with EP. Its 4 KV heads replicate past TP4 and each rank keeps a private host pool, so physical host memory is 2× the logical pool; the layout is computed for TP8 only.",
+        weights: { sharedGiB: 26.011, routedExpertGiB: 769.5 },
+        topk: 2176,
+        tp: 8,
+        dp: 2,
+        hostCopiesPerDp: 2,
+        hostCopiesReason: "Unavailable for MiniMax-M3: it uses GQA with 4 KV heads, so at TP8 each rank holds one head and keeps its own host cache (2 copies of each head). Only MLA/DSA models, whose KV is identical on every TP rank, can share one host cache.",
+        layouts: {
+          fp8: layout([3833856, 128, 0, 0], [1966080, 128, 0, 0], [[1, 134]], [7471104, 128]),
+          bf16: layout([5799936, 128, 0, 0], [2064384, 128, 0, 0], [[1, 70]], [14942208, 128]),
+        },
+      },
+      minimaxm31flash: {
+        name: "MiniMax-M3.1-Flash",
+        note: "Hypothetical estimate: vLLM has no HiSparse support for MiniMax-M3.1-Flash. Assumes a port that offloads main K/V and keeps the BF16 indexer keys on GPU, which caps the gain near 2× with FP8 KV. All 60 layers are sparse. Quantized checkpoint (FP8 attention, 4-bit experts). Its 4 KV heads replicate past TP4 and each rank keeps a private host pool, so physical host memory is 2× the logical pool; the layout is computed for TP8 only.",
+        weights: { sharedGiB: 16.505, routedExpertGiB: 216.422 },
+        topk: 2176,
+        tp: 8,
+        hostCopiesPerDp: 2,
+        hostCopiesReason: "Unavailable for MiniMax-M3.1-Flash: it uses GQA with 4 KV heads, so at TP8 each rank holds one head and keeps its own host cache (2 copies of each head). Only MLA/DSA models, whose KV is identical on every TP rank, can share one host cache.",
+        layouts: {
+          fp8: layout([3932160, 128, 0, 0], [1966080, 128, 0, 0], [[1, 128]], [7864320, 128]),
+          bf16: layout([5898240, 128, 0, 0], [1966080, 128, 0, 0], [[1, 64]], [15728640, 128]),
+        },
+      },
       mistrallarge4: {
         name: "Mistral-Large-4",
         note: "Estimate from the layout merged in vllm-project/vllm#64534, FP8 checkpoint. Weights do not fit on 8 H200s, so this defaults to DP2 × TP8 with EP. Excludes DSpark speculative decoding, which enlarges the hot buffers and adds sliding-window draft caches.",
@@ -916,6 +945,22 @@
           : null),
         lane("Compressor state", n, layer => (c4(layer) || c128(layer))
           ? cell("fixed", "Partial-block buffer for the compressor. Fixed size, stays on GPU.")
+          : null),
+      ];
+    };
+
+    const minimaxM3Lanes = numFull => {
+      const n = 60;
+      const sparse = layer => layer >= numFull;
+      return [
+        ...(numFull ? [lane("Full-attention K/V", n, layer => sparse(layer)
+          ? null
+          : cell("gpu", "Dense GQA K/V (4 heads), read in full every step. Full history stays on GPU."))] : []),
+        lane("Sparse-attention K/V", n, layer => sparse(layer)
+          ? cell("host", "Main GQA K/V (4 heads). Full history offloaded to host; the 17 blocks of 128 tokens the indexer selects (top-16 plus the current block, 2,176 rows) are staged in a GPU hot buffer.")
+          : null),
+        lane("Indexer K", n, layer => sparse(layer)
+          ? cell("gpu", "BF16 indexer keys. Full history stays on GPU so every step can score all blocks.")
           : null),
       ];
     };
@@ -987,6 +1032,8 @@
             : null),
         ];
       },
+      minimaxm3: () => minimaxM3Lanes(3),
+      minimaxm31flash: () => minimaxM3Lanes(0),
       mistrallarge4: () => {
         const n = 72;
         const kvReader = layer => layer >= 39 && layer % 4 === 3;
