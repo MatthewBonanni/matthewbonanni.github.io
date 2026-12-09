@@ -459,6 +459,7 @@
             <option value="kimik31pro">Kimi-K3.1-Pro</option>
             <option value="minimaxm3">MiniMax-M3</option>
             <option value="minimaxm31flash">MiniMax-M3.1-Flash</option>
+            <option value="minimaxm4">MiniMax-M4</option>
             <option value="mistrallarge4">Mistral-Large-4</option>
             <option value="qwen38flash">Qwen3.8-Flash-Next</option>
           </select>
@@ -921,6 +922,23 @@
           "sm100-bf16/nvfp4": layout([4485120, 128, 0, 0], [552960, 128, 0, 0], [[1, 18]], [15728640, 128]),
         },
       },
+      minimaxm4: {
+        name: "MiniMax-M4",
+        note: "Hypothetical estimate from the MiniMax-M4 technical report: weights are not released yet and vLLM has no support. All 68 layers use MSA2: MQA with one shared 256-dim K=V vector per token (FP8, 256 B per layer), 16-token blocks with top-128 selection (2,048 tokens), and an indexer that compresses keys 4× (one 128-dim block-scaled FP4 key per 4 tokens, about 18 B per token per layer). Assumes a port that offloads main KV and keeps the compressed indexer on GPU; MiniMax’s own MFlashKV does the same with SSDs. The single KV head is identical on every TP rank, so the host cache can be shared. Weights are estimated from the architecture with FP4 routed experts (~1.45 TiB), so this defaults to DP2 × TP8 with EP.",
+        weights: { sharedGiB: 31.8, routedExpertGiB: 1417.5 },
+        topk: 2048,
+        indexerDtypes: ["fp4", "fp8", "bf16"],
+        indexerNote: "The report quantizes indexer keys to block-scaled FP4; FP8 and BF16 show the cost of a less aggressive port.",
+        dp: 2,
+        layouts: {
+          fp8: layout([2384896, 128, 0, 0], [156672, 128, 0, 0], [[1, 9]], [2228224, 128]),
+          "fp8/fp8": layout([2506752, 128, 0, 0], [278528, 128, 0, 0], [[1, 16]], [2228224, 128]),
+          "fp8/bf16": layout([2785280, 128, 0, 0], [557056, 128, 0, 0], [[1, 32]], [2228224, 128]),
+          bf16: layout([9226240, 256, 0, 0], [313344, 256, 0, 0], [[1, 9]], [8912896, 256]),
+          "bf16/fp8": layout([4734976, 128, 0, 0], [278528, 128, 0, 0], [[1, 8]], [4456448, 128]),
+          "bf16/bf16": layout([5013504, 128, 0, 0], [557056, 128, 0, 0], [[1, 16]], [4456448, 128]),
+        },
+      },
       mistrallarge4: {
         name: "Mistral-Large-4",
         note: "Estimate from the layout merged in vllm-project/vllm#64534, FP8 checkpoint. Weights do not fit on 8 H200s, so this defaults to DP2 × TP8 with EP. Excludes DSpark speculative decoding, which enlarges the hot buffers and adds sliding-window draft caches.",
@@ -995,7 +1013,7 @@
           ? cell("host", "Main GQA K/V (4 heads). Full history offloaded to host; the 16 blocks of 128 tokens the indexer selects (always including the current block, 2,048 rows) are staged in a GPU hot buffer.")
           : null),
         lane("Indexer K", n, layer => sparse(layer)
-          ? cell("gpu", "BF16 indexer keys. Full history stays on GPU so every step can score all blocks.")
+          ? cell("gpu", "Indexer keys, one per token. Full history stays on GPU so every step can score all blocks.")
           : null),
       ];
     };
@@ -1069,6 +1087,10 @@
       },
       minimaxm3: () => minimaxM3Lanes(3),
       minimaxm31flash: () => minimaxM3Lanes(0),
+      minimaxm4: () => [
+        lane("Shared K=V (MQA)", 68, () => cell("host", "One shared 256-dim K=V vector per token, FP8. Full history offloaded to host; the 128 blocks of 16 tokens the indexer selects (2,048 rows) are staged in a GPU hot buffer.")),
+        lane("Compressed indexer K", 68, layer => cell("gpu", `One 128-dim index key per 4 tokens. Full history stays on GPU so every step can score all blocks.${layer >= 2 ? ` Computed from layer ${layer - 2}’s residual stream (2-layer lookahead).` : ""}`)),
+      ],
       mistrallarge4: () => {
         const n = 72;
         const kvReader = layer => layer >= 39 && layer % 4 === 3;
@@ -1188,7 +1210,7 @@
       if (event.target.dataset?.note) describeLayerCell(event.target);
     });
 
-    const dtypeLabels = { fp8: "FP8", bf16: "BF16", nvfp4: "NVFP4" };
+    const dtypeLabels = { fp8: "FP8", bf16: "BF16", nvfp4: "NVFP4", fp4: "FP4" };
 
     function layoutFor(model, kvDtype, indexerDtype = model.indexerDtypes[0]) {
       const keys = [`${kvDtype}/${indexerDtype}`];
