@@ -461,6 +461,8 @@
             <option value="minimaxm31flash">MiniMax-M3.1-Flash</option>
             <option value="minimaxm4">MiniMax-M4</option>
             <option value="mistrallarge4">Mistral-Large-4</option>
+            <option value="nemochonkflash">NemoChonk-Flash</option>
+            <option value="nemochonknano">NemoChonk-Nano</option>
             <option value="qwen38flash">Qwen3.8-Flash-Next</option>
           </select>
           <p class="inline-hint" id="modelNote"></p>
@@ -954,6 +956,40 @@
           "sm100-bf16": layout([5087232, 64, 0, 0], [442368, 64, 0, 8670], [[17, 64]], [4644864, 64]),
         },
       },
+      nemochonkflash: {
+        name: "NemoChonk-Flash",
+        note: "Projection: HiSparse support for NemoChonk-Flash-422B-A24B-Preview is not merged in vLLM, and model support itself is still the open vllm-project/vllm#75326. Layout computed from an unmerged HiSparse port on top of that PR, FP8 KV checkpoint. Hybrid model: 40 of its 52 blocks are Gated DeltaProduct linear attention with fixed-size state, and only the 12 sparse-MQA layers store per-token KV. GDP state shards by TP, so the layout is computed for TP8 only. In that port each 64-token device or hot page takes a whole pool block sized for the GDP state, which limits the gain at short contexts, and each rank keeps a private host pool for the single KV head, so physical host memory is 8× the logical pool. Excludes the MTP draft (depth 3), which enlarges the hot buffers to 5× top-k and adds draft caches and weights.",
+        weights: { sharedGiB: 33.635, routedExpertGiB: 200.812 },
+        topk: 2048,
+        indexerDtypes: ["fp8"],
+        indexerNote: "The checkpoints store FP8 indexer keys (132 B per token per attention layer), one indexer per attention layer.",
+        tp: 8,
+        hostCopiesPerDp: 8,
+        hostCopiesReason: "Unavailable for NemoChonk-Flash: the unmerged port stores sparse-MQA K/V as a generic attention cache, which keeps a private host pool on every TP rank. Its single KV head is replicated on all 8 ranks, so the host cache is held 8 times.",
+        layouts: {
+          "sm90-fp8": layout([2027520, 256, 8, 0], [7400448, 4608, 2, 254], [[1, 64]], [405504, 64]),
+          "sm90-bf16": layout([2669568, 192, 6, 0], [7400448, 4608, 2, 254], [[1, 64]], [786432, 64]),
+          "sm100-fp8": layout([2027520, 256, 12, 0], [7400448, 4608, 3, 510], [[1, 64]], [405504, 64]),
+          "sm100-bf16": layout([2669568, 192, 9, 0], [7400448, 4608, 3, 510], [[1, 64]], [786432, 64]),
+        },
+      },
+      nemochonknano: {
+        name: "NemoChonk-Nano",
+        note: "Projection: HiSparse support for NemoChonk-Nano-95B-A7B-Preview is not merged in vLLM, and model support itself is still the open vllm-project/vllm#75326. Layout computed from an unmerged HiSparse port on top of that PR, FP8 KV checkpoint. Hybrid model: 32 of its 40 blocks are Gated DeltaProduct linear attention with fixed-size state, and only the 8 sparse-MQA layers store per-token KV. GDP state shards by TP, so the layout is computed for TP8 only. In that port each 64-token device or hot page takes a whole pool block sized for the GDP state, which limits the gain at short contexts, and each rank keeps a private host pool for the single KV head, so physical host memory is 8× the logical pool. Excludes the MTP draft (depth 3), which enlarges the hot buffers to 5× top-k and adds draft caches and weights.",
+        weights: { sharedGiB: 12.563, routedExpertGiB: 44.625 },
+        topk: 2048,
+        indexerDtypes: ["fp8"],
+        indexerNote: "The checkpoints store FP8 indexer keys (132 B per token per attention layer), one indexer per attention layer.",
+        tp: 8,
+        hostCopiesPerDp: 8,
+        hostCopiesReason: "Unavailable for NemoChonk-Nano: the unmerged port stores sparse-MQA K/V as a generic attention cache, which keeps a private host pool on every TP rank. Its single KV head is replicated on all 8 ranks, so the host cache is held 8 times.",
+        layouts: {
+          "sm90-fp8": layout([1013760, 192, 8, 0], [3551328, 3328, 2, 254], [[1, 64]], [270336, 64]),
+          "sm90-bf16": layout([1216512, 128, 8, 0], [3581952, 3328, 2, 254], [[1, 64]], [524288, 64]),
+          "sm100-fp8": layout([1013760, 192, 12, 0], [3551328, 3328, 3, 510], [[1, 64]], [270336, 64]),
+          "sm100-bf16": layout([1216512, 128, 12, 0], [3551232, 3264, 3, 510], [[1, 64]], [524288, 64]),
+        },
+      },
       qwen38flash: {
         name: "Qwen3.8-Flash-Next",
         note: "Estimate from the layout in vllm-project/vllm#59209 (open), BF16 checkpoint. GDN state shards by TP, so the layout is computed for TP8 only. Its 2 KV heads replicate past TP2 and each rank keeps a private host pool, so physical host memory is 4× the logical pool. Context is limited to 256k.",
@@ -1014,6 +1050,21 @@
           : null),
         lane("Indexer K", n, layer => sparse(layer)
           ? cell("gpu", "Indexer keys, one per token. Full history stays on GPU so every step can score all blocks.")
+          : null),
+      ];
+    };
+
+    const nemoChonkLanes = (n, attentionLayers) => {
+      const attn = layer => attentionLayers.includes(layer);
+      return [
+        lane("GDP linear-attention state", n, layer => attn(layer)
+          ? null
+          : cell("fixed", "Gated DeltaProduct recurrent and conv state. Fixed size regardless of context, stays on GPU.")),
+        lane("Sparse MQA K/V", n, layer => attn(layer)
+          ? cell("host", "One [K | V] row per token (1 KV head, 256-dim). Full history offloaded to host; the top-2,048 rows the indexer selects are staged in a GPU hot buffer.")
+          : null),
+        lane("Indexer K", n, layer => attn(layer)
+          ? cell("gpu", "Indexer keys. Full history stays on GPU so every step can score all tokens.")
           : null),
       ];
     };
@@ -1106,6 +1157,8 @@
             : cell("shared", `No indexer cache. Reuses layer ${indexSource(layer)}’s top-K selection.`)),
         ];
       },
+      nemochonkflash: () => nemoChonkLanes(52, [3, 7, 11, 15, 19, 23, 27, 32, 36, 40, 44, 48]),
+      nemochonknano: () => nemoChonkLanes(40, [3, 7, 12, 17, 22, 27, 32, 36]),
       dsv4pro: () => dsv4Lanes([128, 128, ...Array.from({ length: 59 }, (_, i) => (i % 2 ? 128 : 4))], 1024),
       dsv4flash: () => dsv4Lanes([0, 0, ...Array.from({ length: 41 }, (_, i) => (i % 2 ? 128 : 4))], 512),
       dsv41flash: () => {
